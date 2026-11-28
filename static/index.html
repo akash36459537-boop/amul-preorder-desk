@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Parlour Pre-Order Desk</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root { --ink: #1c2330; --muted: #5b6575; --line: #d9dee7; --accent: #1f4fa3; --bad: #b3261e; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--ink); background: #f4f6fa; }
+    main { max-width: 760px; margin: 0 auto; padding: 24px 16px; }
+    h1 { font-size: 1.4rem; }
+    section { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    #app { background: none; border: 0; padding: 0; }
+    [hidden] { display: none !important; }
+    label { display: block; margin-bottom: 10px; color: var(--muted); }
+    input, textarea { display: block; width: 100%; margin-top: 4px; padding: 8px; font: inherit;
+                      border: 1px solid var(--line); border-radius: 6px; }
+    button { font: inherit; padding: 6px 14px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: wait; }
+    .bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); }
+    #who, #complaint-result { overflow-wrap: anywhere; }
+    .error { color: var(--bad); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Parlour Pre-Order Desk</h1>
+
+  <section id="login-card">
+    <form id="login-form" novalidate>
+      <label>Email <input id="email" type="email" autocomplete="username"></label>
+      <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+      <button type="submit">Log in</button>
+    </form>
+    <p id="message" role="status"></p>
+  </section>
+
+  <section id="app" hidden>
+    <div class="bar">
+      <span id="who"></span>
+      <button id="logout" type="button">Log out</button>
+    </div>
+
+    <section>
+      <h2>Orders</h2>
+      <p id="orders-status" role="status"></p>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>ID</th><th>Slot</th><th>Status</th><th>Total</th><th>Action</th></tr></thead>
+          <tbody id="orders-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="complaint-card" hidden>
+      <h2>File a complaint</h2>
+      <form id="complaint-form" novalidate>
+        <label>Parlour number <input id="complaint-parlour" type="number" min="1" step="1"></label>
+        <label>What happened? <textarea id="complaint-text" rows="4" maxlength="500"></textarea></label>
+        <button type="submit">Send complaint</button>
+      </form>
+      <p id="complaint-result" role="status"></p>
+    </section>
+  </section>
+</main>
+
+<script>
+  const API_BASE = "http://127.0.0.1:8000";
+  const NEXT_STATUS = { placed: "accepted", accepted: "preparing", preparing: "ready", ready: "collected" };
+
+  const $ = (id) => document.getElementById(id);
+  let session = 0; // bumped on login and logout so that late responses are ignored
+
+  function show(element, text, isError = false) {
+    element.textContent = text; // textContent never interprets markup
+    element.classList.toggle("error", isError);
+  }
+
+  async function api(path, { method = "GET", body } = {}) {
+    const headers = {};
+    const token = localStorage.getItem("token");
+    if (token) headers["Authorization"] = "Bearer " + token;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+
+    let response;
+    try {
+      response = await fetch(API_BASE + path, {
+        method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new Error("Cannot reach the API at " + API_BASE);
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = data && data.detail;
+      const text = Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : detail;
+      const error = new Error(text || "Request failed (" + response.status + ")");
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function logout(message = "", isError = false) {
+    session += 1;
+    localStorage.removeItem("token");
+    localStorage.removeItem("role");
+    $("orders-body").replaceChildren();
+    show($("orders-status"), "");
+    show($("complaint-result"), "");
+    $("complaint-form").reset();
+    $("who").textContent = "";
+    $("app").hidden = true;
+    $("complaint-card").hidden = true;
+    $("login-card").hidden = false;
+    show($("message"), message, isError);
+  }
+
+  // An expired token sends the user back to the login card.
+  function handleError(error, element) {
+    if (error.status === 401) logout("Your session has expired. Please log in again.", true);
+    else show(element, error.message, true);
+  }
+
+  function orderRow(order) {
+    const row = document.createElement("tr");
+    for (const value of [order.id, order.pickup_slot, order.status, "INR " + order.total_inr]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.appendChild(cell);
+    }
+    const action = document.createElement("td");
+    const next = NEXT_STATUS[order.status];
+    const role = localStorage.getItem("role"); // display only; the API enforces roles
+    if (next && (role === "parlour_manager" || role === "admin")) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Mark " + next;
+      button.dataset.id = order.id;
+      button.dataset.next = next;
+      action.appendChild(button);
+    }
+    row.appendChild(action);
+    return row;
+  }
+
+  async function loadOrders() {
+    const mine = session;
+    show($("orders-status"), "Loading orders...");
+    try {
+      const orders = await api("/orders?limit=20");
+      if (mine !== session) return;
+      $("orders-body").replaceChildren(...orders.map(orderRow));
+      show($("orders-status"), orders.length ? "" : "No orders yet.");
+    } catch (error) {
+      if (mine === session) handleError(error, $("orders-status"));
+    }
+  }
+
+  async function enterApp() {
+    const user = await api("/users/me");
+    localStorage.setItem("role", user.role);
+    session += 1;
+    $("who").textContent = user.email + " (" + user.role + ")";
+    $("login-card").hidden = true;
+    $("app").hidden = false;
+    $("complaint-card").hidden = user.role !== "customer";
+    await loadOrders();
+  }
+
+  $("login-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const email = $("email").value.trim();
+    const password = $("password").value;
+    if (!email || !password) {
+      show($("message"), "Enter both email and password.", true);
+      return;
+    }
+    show($("message"), "Logging in...");
+    try {
+      localStorage.removeItem("token");
+      const result = await api("/auth/login", { method: "POST", body: { email, password } });
+      localStorage.setItem("token", result.access_token);
+      await enterApp();
+      $("password").value = "";
+      show($("message"), "");
+    } catch (error) {
+      logout(error.message, true);
+    }
+  });
+
+  $("logout").addEventListener("click", () => logout());
+
+  // One delegated listener handles every "Mark ..." button.
+  $("orders-body").addEventListener("click", async (event) => {
+    if (event.target.tagName !== "BUTTON") return;
+    const button = event.target;
+    const mine = session;
+    button.disabled = true;
+    try {
+      await api("/orders/" + button.dataset.id + "/status", {
+        method: "PATCH", body: { status: button.dataset.next },
+      });
+      if (mine === session) await loadOrders();
+    } catch (error) {
+      button.disabled = false;
+      if (mine === session) handleError(error, $("orders-status"));
+    }
+  });
+
+  $("complaint-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const result = $("complaint-result");
+    const parlourId = Number($("complaint-parlour").value);
+    const text = $("complaint-text").value;
+    if (!Number.isInteger(parlourId) || parlourId < 1 || !text.trim()) {
+      show(result, "Enter a parlour number and the complaint text.", true);
+      return;
+    }
+    const mine = session;
+    const submit = event.submitter;
+    if (submit) submit.disabled = true;
+    show(result, "Sending...");
+    try {
+      const filed = await api("/complaints", { method: "POST", body: { parlour_id: parlourId, text } });
+      if (mine !== session) return;
+      show(result, `Filed as ${filed.category} / ${filed.priority} - ${filed.summary}`);
+      $("complaint-text").value = "";
+    } catch (error) {
+      if (mine === session) handleError(error, result);
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  });
+
+  // Keep the user logged in across a page reload.
+  if (localStorage.getItem("token")) {
+    enterApp().catch((error) => logout(error.message, true));
+  }
+</script>
+</body>
+</html>
